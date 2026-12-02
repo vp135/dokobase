@@ -53,6 +53,11 @@ public class DokoServer extends BaseServer {
 
     @Override
     public void handleInput(MessageIn message) {
+        try {
+            Thread.sleep(500);
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
         Message requestObject;
         try {
             requestObject = Message.fromString(message.getInput());
@@ -69,12 +74,18 @@ public class DokoServer extends BaseServer {
         }
         Player player = getAuthenticatedPlayer(message);
         try {
-            if (player == null || !isValidGameMessage(player, requestObject)) {
-                log.warn(Constants.REJECTED_UNAUTHORIZED_OR_INVALID_DOPPELKOPF_ACTION);
+            if (player == null) {
+                log.warn("Rejected Doppelkopf command {}: no authenticated player", requestObject.getCommand());
+                return;
+            }
+            if (!isValidGameMessage(player, requestObject)) {
                 return;
             }
         } catch (RuntimeException ex) {
-            log.warn(Constants.REJECTED_UNAUTHORIZED_OR_INVALID_DOPPELKOPF_ACTION);
+            log.warn(Constants.REJECTED_UNAUTHORIZED_OR_INVALID_DOPPELKOPF_ACTION, ex);
+            if (player != null && MessagePutCard.COMMAND.equals(requestObject.getCommand())) {
+                sendCardPlayRejection(player, "Der Spielzug konnte nicht geprüft werden. Bitte versuche es erneut.");
+            }
             return;
         }
         super.handleInput(message);
@@ -111,36 +122,118 @@ public class DokoServer extends BaseServer {
                 return isValidCardPlay(player, message);
             case MessageGameSelected.COMMAND:
                 MessageGameSelected selection = new MessageGameSelected(message);
-                return wait4Gesund && player.isNotSpectator()
-                        && selection.getPlayerNumber() == player.getNumber();
+                if (!wait4Gesund) {
+                    return rejectInvalidGameMessage(player, message, "game selection is not currently allowed");
+                }
+                if (!player.isNotSpectator()) {
+                    return rejectInvalidGameMessage(player, message, "spectators cannot select a game");
+                }
+                if (selection.getPlayerNumber() != player.getNumber()) {
+                    return rejectInvalidGameMessage(player, message, "player number does not match the authenticated player");
+                }
+                return true;
             case MessageCurrentStich.LAST:
             case MessageCurrentStich.SPECIFIC:
-                return new MessageCurrentStich(message).getPlayerNumber() == player.getNumber();
+                if (new MessageCurrentStich(message).getPlayerNumber() != player.getNumber()) {
+                    return rejectInvalidGameMessage(player, message, "player number does not match the authenticated player");
+                }
+                return true;
             case MessageGetArmut.COMMAND:
-                return pendingArmutPlayer == player
-                        && new MessageGetArmut(message).getPlayerNumber() == player.getNumber();
+                if (pendingArmutPlayer != player) {
+                    return rejectInvalidGameMessage(player, message, "player is not the pending Armut responder");
+                }
+                if (new MessageGetArmut(message).getPlayerNumber() != player.getNumber()) {
+                    return rejectInvalidGameMessage(player, message, "player number does not match the authenticated player");
+                }
+                return true;
             case MessageSendCards.COMMAND:
                 MessageSendCards cards = new MessageSendCards(message);
                 if (MessageSendCards.RICH.equals(cards.getReceiver())) {
-                    return player.getNumber() == armutplayer
-                            && selectedGame == ARMUT
-                            && hasArmutCardsFromHand(player, message.getParams().getAsJsonArray(Constants.CARDS));
+                    if (player.getNumber() != armutplayer) {
+                        return rejectInvalidGameMessage(player, message, "only the Armut player can send cards to the rich");
+                    }
+                    if (selectedGame != ARMUT) {
+                        return rejectInvalidGameMessage(player, message, "the selected game is not Armut");
+                    }
+                    if (!hasArmutCardsFromHand(player, message.getParams().getAsJsonArray(Constants.CARDS))) {
+                        return rejectInvalidGameMessage(player, message, "sent cards are not valid cards from the player's hand");
+                    }
+                    return true;
                 }
-                return MessageSendCards.POOR.equals(cards.getReceiver())
-                        && selectedGame == ARMUT
-                        && armutReceiver == player
-                        && armutCards != null
-                        && hasCardsFromHand(player, message.getParams().getAsJsonArray(Constants.CARDS),
-                        armutCards.size());
+                if (!MessageSendCards.POOR.equals(cards.getReceiver())) {
+                    return rejectInvalidGameMessage(player, message, "unknown card receiver");
+                }
+                if (selectedGame != ARMUT) {
+                    return rejectInvalidGameMessage(player, message, "the selected game is not Armut");
+                }
+                if (armutReceiver != player) {
+                    return rejectInvalidGameMessage(player, message, "player is not the Armut receiver");
+                }
+                if (armutCards == null) {
+                    return rejectInvalidGameMessage(player, message, "there are no Armut cards to return");
+                }
+                if (!hasCardsFromHand(player, message.getParams().getAsJsonArray(Constants.CARDS), armutCards.size())) {
+                    return rejectInvalidGameMessage(player, message, "returned cards are not valid cards from the player's hand");
+                }
+                return true;
             case MessageCardsReturned.COMMAND:
-                return player.getNumber() == armutplayer && armutReceiver != null;
+                if (player.getNumber() != armutplayer) {
+                    return rejectInvalidGameMessage(player, message, "only the Armut player can return the cards");
+                }
+                if (armutReceiver == null) {
+                    return rejectInvalidGameMessage(player, message, "there is no Armut receiver");
+                }
+                return true;
             case MessageSchweinExists.COMMAND:
-                return (selectedGame == NORMAL || selectedGame == KARO || selectedGame == ARMUT)
-                        && player.getHand() != null
-                        && player.getHand().stream().filter(card ->
-                        card.suit.equals(Statics.KARO) && card.kind.equals(Statics.ASS)).count() >= 2;
+                if (selectedGame != NORMAL && selectedGame != KARO && selectedGame != ARMUT) {
+                    return rejectInvalidGameMessage(player, message, "Schwein is not allowed in the selected game");
+                }
+                if (player.getHand() == null || player.getHand().stream().filter(card ->
+                        card.suit.equals(Statics.KARO) && card.kind.equals(Statics.ASS)).count() < 2) {
+                    return rejectInvalidGameMessage(player, message, "player does not hold both diamond aces");
+                }
+                return true;
             default:
                 return true;
+        }
+    }
+
+    private boolean rejectInvalidGameMessage(Player player, Message message, String reason) {
+        log.warn("Rejected invalid Doppelkopf command {} from player {}: {}",
+                message.getCommand(), player.getNumber(), reason);
+        if (MessagePutCard.COMMAND.equals(message.getCommand())) {
+            sendCardPlayRejection(player, cardPlayRejectionMessage(reason));
+        }
+        return false;
+    }
+
+    private void sendCardPlayRejection(Player player, String reason) {
+        queueOut(player, new MessageDisplayMessage("Karte abgelehnt: " + reason));
+        if (gameRunning && currentPlayer >= 0 && currentPlayer < players.size()) {
+            queueOut(player, new MessageWait4Player(players.get(currentPlayer).getName()));
+        }
+    }
+
+    private String cardPlayRejectionMessage(String reason) {
+        switch (reason) {
+            case "card number is missing":
+                return "Es wurde keine Karte angegeben.";
+            case "no game is running":
+                return "Es läuft gerade kein Spiel.";
+            case "game selection is still in progress":
+                return "Die Spielauswahl läuft noch.";
+            case "spectators cannot play cards":
+                return "Zuschauer können keine Karten spielen.";
+            case "player number does not match the authenticated player":
+                return "Die Spielerangabe stimmt nicht.";
+            case "it is not this player's turn":
+                return "Du bist nicht am Zug.";
+            case "played card is not in the player's hand":
+                return "Die Karte ist nicht auf deiner Hand.";
+            case "played card does not follow suit":
+                return "Du musst bedienen.";
+            default:
+                return "Der Spielzug ist ungültig.";
         }
     }
 
@@ -149,14 +242,26 @@ public class DokoServer extends BaseServer {
         JsonArray cardNumber = new JsonArray();
         JsonElement cardNumberElement = message.getParams().get(Constants.CARD_NUMBER);
         if (cardNumberElement == null) {
-            return false;
+            return rejectInvalidGameMessage(player, message, "card number is missing");
         }
         cardNumber.add(cardNumberElement);
-        if (!gameRunning || wait4Gesund || !player.isNotSpectator()
-                || putCard.getPlayerNumber() != player.getNumber()
-                || putCard.getPlayerNumber() != currentPlayer
-                || !hasCardsFromHand(player, cardNumber, 1)) {
-            return false;
+        if (!gameRunning) {
+            return rejectInvalidGameMessage(player, message, "no game is running");
+        }
+        if (wait4Gesund) {
+            return rejectInvalidGameMessage(player, message, "game selection is still in progress");
+        }
+        if (!player.isNotSpectator()) {
+            return rejectInvalidGameMessage(player, message, "spectators cannot play cards");
+        }
+        if (putCard.getPlayerNumber() != player.getNumber()) {
+            return rejectInvalidGameMessage(player, message, "player number does not match the authenticated player");
+        }
+        if (putCard.getPlayerNumber() != currentPlayer) {
+            return rejectInvalidGameMessage(player, message, "it is not this player's turn");
+        }
+        if (!hasCardsFromHand(player, cardNumber, 1)) {
+            return rejectInvalidGameMessage(player, message, "played card is not in the player's hand");
         }
         if (!c.other.bedienen || stich == null || stich.getCardMap().isEmpty()
                 || stich.getCardMap().size() > 3) {
@@ -170,12 +275,16 @@ public class DokoServer extends BaseServer {
             return true;
         }
         boolean ledTrump = DokoCards.isTrumpf(leadCard, selectedGame);
-        return player.getHand().stream().noneMatch(card -> ledTrump
+        boolean hasToFollowSuit = player.getHand().stream().anyMatch(card -> ledTrump
                 ? DokoCards.isTrumpf(card, selectedGame)
-                : card.suit.equals(leadCard.suit))
-                || (ledTrump
+                : card.suit.equals(leadCard.suit));
+        boolean playedSuit = ledTrump
                 ? DokoCards.isTrumpf(putCard.getCard(Statics.game.DOKO), selectedGame)
-                : putCard.getCard(Statics.game.DOKO).suit.equals(leadCard.suit));
+                : putCard.getCard(Statics.game.DOKO).suit.equals(leadCard.suit);
+        if (hasToFollowSuit && !playedSuit) {
+            return rejectInvalidGameMessage(player, message, "played card does not follow suit");
+        }
+        return true;
     }
 
     private boolean hasCardsFromHand(Player player, JsonArray cardNumbers, int expectedCount) {

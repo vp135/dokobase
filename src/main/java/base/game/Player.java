@@ -189,6 +189,7 @@ public class Player {
     }
 
     public void removeCard(Card card) {
-        removeCard(card.suit, card.kind);
+        hand.stream().filter(handCard -> handCard.cardNumber == card.cardNumber).findFirst()
+                .ifPresent(hand::remove);
     }
 }
